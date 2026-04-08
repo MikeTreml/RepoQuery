@@ -180,6 +180,129 @@ def _minify(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 @mcp.tool()
+def get_help() -> str:
+    """
+    Returns a guide on all RepoQuery tools — what they do, when to use them,
+    and the recommended patterns for efficient repo navigation.
+    Call this first if you are unfamiliar with RepoQuery or need a refresher.
+    No API calls are made. No rate limit cost.
+    """
+    return f"""
+RepoQuery — GitHub Repo Search MCP Server
+Connected repo: {GITHUB_REPO}
+
+════════════════════════════════════════
+TOOLS AT A GLANCE
+════════════════════════════════════════
+
+get_help()
+  This tool. Free, no API call. Call anytime.
+
+get_repo_info()
+  Basic repo metadata: name, description, default branch, size, language.
+  Use to: verify connection, confirm which repo is attached.
+  Rate bucket: none (lightweight metadata endpoint).
+
+search_files(name_pattern, max_results=30)
+  Find files by filename or partial filename. Returns paths only, no content.
+  Use to: locate where a class/table/form is defined.
+  Example: search_files("LedgerJournal") → list of matching .cs paths
+  Rate bucket: SEARCH (25 calls/60s — use sparingly).
+
+search_code(query, max_results=20, file_extension=None)
+  Full-text code search across the repo. Returns paths + short snippets.
+  Use to: find usages of a method, symbol, or string across all files.
+  Example: search_code("SysTestCase", file_extension="cs")
+  Rate bucket: SEARCH (25 calls/60s — use sparingly).
+  Note: GitHub indexes new/updated repos over a few hours. Search may return
+        0 results briefly after large pushes.
+
+list_directory(path="", max_results=50)
+  List files and subfolders at a path. Returns names, paths, types only.
+  Use to: browse structure, discover what's in a module folder.
+  Example: list_directory("AxClass/GeneralLedger")
+  Rate bucket: CONTENTS (60 calls/60s).
+
+get_file(path, max_chars=8000, minify=False)
+  Read a file's content, truncated at max_chars with a notice if cut short.
+  Use to: inspect a small/medium file, read the top of a large file.
+  Note: truncation is approximate (cuts at char boundary, not line boundary).
+        Prefer get_file_around_term for targeted reads of large files.
+  Rate bucket: CONTENTS (60 calls/60s). Cache hit = free (no API call).
+
+get_file_around_term(path, term, context_lines=60, minify=False)
+  Reads only the lines around every occurrence of a term in a file.
+  Use to: find a method, see where a variable is used, targeted inspection.
+  Example: get_file_around_term("AxClass/GL/BigClass.cs", "doPost")
+  Returns: line range header + surrounding lines for each match.
+  Most token-efficient way to read a large file when you know what to look for.
+  Rate bucket: CONTENTS (60 calls/60s). Cache hit = free.
+
+get_file_chunk(path, chunk_index=0, lines_per_chunk=150, minify=False)
+  Read a large file in fixed-size chunks by index (0-based).
+  Use to: page through a file when get_file_around_term isn't enough.
+  Response includes total_chunks so you know how many passes are needed.
+  Example: get_file_chunk("BigClass.cs", chunk_index=2, lines_per_chunk=150)
+  Rate bucket: CONTENTS (60 calls/60s). Cache hit = free after first fetch.
+
+════════════════════════════════════════
+DECISION PATTERNS
+════════════════════════════════════════
+
+Finding a file by name:
+  → search_files("ClassName")
+  → get_file(path)
+
+Finding where a symbol/method is used:
+  → search_code("methodName")
+  → get_file_around_term(path, "methodName")
+
+Browsing a module:
+  → list_directory("AxClass/ModuleName")
+  → get_file(chosen_path)
+
+Reading a large file:
+  → get_file_around_term(path, known_term)   ← try this first
+  → get_file_chunk(path, chunk_index=0)      ← only if you need full content
+
+════════════════════════════════════════
+RATE LIMITS
+════════════════════════════════════════
+
+Two buckets, tracked client-side (server refuses before hitting GitHub):
+
+  SEARCH   — 25 calls per 60 seconds  (search_code, search_files)
+  CONTENTS — 60 calls per 60 seconds  (list_directory, get_file, get_file_around_term, get_file_chunk)
+
+Cache hits (files already fetched this session) cost nothing — no API call made.
+If you get a "Wait Xs" error, pause and retry after that many seconds.
+Avoid retrying in a tight loop — each retry resets the cooldown.
+
+minify=True on any file-reading tool strips trailing whitespace and collapses
+blank lines (~15-25% smaller output). Useful for large files to save tokens.
+
+════════════════════════════════════════
+FILE STRUCTURE OF THIS REPO
+════════════════════════════════════════
+
+This is a Dynamics 365 Finance & Operations (X++) codebase.
+Files use .cs extension for GitHub syntax highlighting but contain X++ code.
+
+  AxClass/          Business logic classes, ATL tests
+  AxTable/          Database table definitions
+  AxForm/           UI form definitions
+  AxQuery/          AOT query definitions
+  AxView/           SQL view definitions
+  AxDataEntityView/ OData data entities
+  AxMap/            Field mappings
+
+Each directory is subdivided by module (e.g. AxClass/GeneralLedger/).
+ATL test classes are prefixed with ATL or Atl.
+Country-specific code uses suffixes: _BR, _IN, _RU, _MX, etc.
+"""
+
+
+@mcp.tool()
 def get_repo_info() -> dict:
     """
     Returns basic metadata about the configured GitHub repository.
