@@ -8,6 +8,7 @@ import json
 import os
 import re
 import time
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 
@@ -30,6 +31,38 @@ LOG_FILE = TEMP_DIR / "access_log.jsonl"
 
 mcp = FastMCP("RepoQuery")
 
+# ---------------------------------------------------------------------------
+# Client-side rate limiting
+# Tracks recent call timestamps per bucket to avoid hitting GitHub's limits
+# before the request is even sent.
+# ---------------------------------------------------------------------------
+
+# Search API: GitHub hard limit is 30 req/min. We cap at 25 to leave headroom.
+# Contents API: no published hard number, ~80/min observed. We cap at 60.
+_RATE_LIMITS = {
+    "search":   {"max": 25, "window": 60},
+    "contents": {"max": 60, "window": 60},
+}
+_rate_buckets: dict[str, deque] = {k: deque() for k in _RATE_LIMITS}
+
+
+def _check_rate(bucket: str) -> str | None:
+    """
+    Returns None if the call is allowed, or an error string with seconds to wait.
+    Prunes timestamps older than the window before checking.
+    """
+    cfg = _RATE_LIMITS[bucket]
+    q = _rate_buckets[bucket]
+    now = time.monotonic()
+    # Drop timestamps outside the rolling window
+    while q and now - q[0] > cfg["window"]:
+        q.popleft()
+    if len(q) >= cfg["max"]:
+        wait = cfg["window"] - (now - q[0])
+        return f"Error: Client rate limit reached ({cfg['max']} {bucket} calls/{cfg['window']}s). Wait {wait:.0f}s before retrying."
+    q.append(now)
+    return None
+
 
 # ---------------------------------------------------------------------------
 # Internal helpers
@@ -48,8 +81,9 @@ def _http_error(response: httpx.Response, context: str = "") -> str:
     if response.status_code == 401:
         return "Error: Bad token or token expired. Check GITHUB_TOKEN in .env"
     if response.status_code in (403, 429):
-        retry = response.headers.get("Retry-After", "unknown")
-        return f"Error: Rate limited. Retry after {retry}s. GitHub allows 30 code searches/min for authenticated users."
+        retry = response.headers.get("Retry-After")
+        retry_msg = f" Retry after {retry}s." if retry else " Wait a moment and retry."
+        return f"Error: Rate limited by GitHub.{retry_msg} (Search API: 30 req/min; Contents API: ~80 req/min per authenticated user.)"
     if response.status_code == 404:
         return f"Error: Not found (404){' — ' + context if context else ''}."
     return f"Error: GitHub API returned {response.status_code}: {response.text[:300]}"
@@ -95,6 +129,10 @@ def _fetch_file(repo_path: str) -> tuple[str, bool, str | None]:
     cached = _cache_load(repo_path)
     if cached is not None:
         return cached, True, None
+
+    err = _check_rate("contents")
+    if err:
+        return "", False, err
 
     try:
         with httpx.Client() as client:
@@ -181,6 +219,9 @@ def search_code(query: str, max_results: int = 20, file_extension: str = None) -
     if file_extension:
         q += f" extension:{file_extension}"
     _log("search_code", query=query, max_results=max_results, file_extension=file_extension)
+    err = _check_rate("search")
+    if err:
+        return [{"error": err}]
     try:
         with httpx.Client() as client:
             r = client.get(
@@ -216,6 +257,9 @@ def search_files(name_pattern: str, max_results: int = 30) -> list:
     max_results = min(max_results, 30)
     q = f"filename:{name_pattern} repo:{GITHUB_REPO}"
     _log("search_files", name_pattern=name_pattern, max_results=max_results)
+    err = _check_rate("search")
+    if err:
+        return [{"error": err}]
     try:
         with httpx.Client() as client:
             r = client.get(
@@ -241,6 +285,9 @@ def list_directory(path: str = "", max_results: int = 50) -> list:
     """
     max_results = min(max_results, 200)
     _log("list_directory", path=path, max_results=max_results)
+    err = _check_rate("contents")
+    if err:
+        return [{"error": err}]
     try:
         with httpx.Client() as client:
             r = client.get(
